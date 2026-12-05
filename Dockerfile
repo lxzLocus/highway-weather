@@ -1,11 +1,17 @@
-# 静的 1 ファイルの Web アプリを nginx で配信するだけの最小イメージ。
-# 外部 API (OSRM / Open-Meteo / Nominatim) はすべてブラウザ側から直接叩くため、
+# Rust (std のみ) の極小静的サーバー。index.html / wind-utils.js はバイナリに埋め込み。
+# 外部 API (OSRM / Valhalla / Open-Meteo / Nominatim) はすべてブラウザ側から直接叩くため、
 # サーバー側の依存・環境変数・キーは一切不要。
-FROM nginx:1.27-alpine
+FROM rust:1-alpine AS build
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY index.html wind-utils.js ./
+RUN cargo build --release --locked
 
-COPY index.html /usr/share/nginx/html/index.html
-
-EXPOSE 80
-
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1/ || exit 1
+FROM scratch
+COPY --from=build /app/target/release/highway-weather /highway-weather
+ENV PORT=8080
+EXPOSE 8080
+USER 65534:65534
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/highway-weather", "--health"]
+ENTRYPOINT ["/highway-weather"]

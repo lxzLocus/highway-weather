@@ -8,4 +8,4 @@ services:
     container_name: highway-weather
     restart: unless-stopped
     ports:
-      - "8090:80"
+      - "8090:8080"

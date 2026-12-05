@@ -191,7 +191,7 @@
 
 <header>
   <h1>🛣️ 高速道路 天気予報シミュレーター</h1>
-  <p>出発IC・到着ICと速度から、各地点の通過時刻とその時間帯の天気・風を予測します</p>
+  <p>出発地・到着地と速度から、各地点の通過時刻とその時間帯の天気・風を予測します(高速道路・下道に対応)</p>
 </header>
 
 <div class="container">
@@ -212,6 +212,14 @@
         <input id="toInput" class="w-ic" placeholder="例: 名古屋IC" autocomplete="off">
         <div id="toList" class="ac-list"></div>
       </div>
+      <div class="field">
+        <label>道路</label>
+        <div class="radio-group">
+          <label><input type="radio" name="roadMode" value="hw" checked> 高速優先</label>
+          <label><input type="radio" name="roadMode" value="notoll"> 有料道路を避ける</label>
+          <label><input type="radio" name="roadMode" value="local"> 下道のみ</label>
+        </div>
+      </div>
       <button id="routeBtn" class="primary">① ルート検索</button>
     </div>
     <div id="routeChips" class="route-chips"></div>
@@ -220,7 +228,7 @@
       <div class="panel-help">
         方法A: Google Maps で経路を表示し、アドレスバーの URL をそのまま貼り付け(ドラッグした経由点も座標として抽出します。短縮URL maps.app.goo.gl は不可)。
         方法B: GPX / KML ファイルを読み込み(Google マイマップのエクスポートや、経路URLを GPX に変換するツール等)。
-        いずれも OSRM で道路に沿って再構築するため、細部が完全一致しない場合があります。
+        いずれも上の「道路」設定に従って道路に沿って再構築するため、細部が完全一致しない場合があります。
       </div>
       <div class="row">
         <div class="field" style="flex:1; min-width:280px;">
@@ -250,7 +258,7 @@
         <input id="timeInput" type="datetime-local" class="w-md">
       </div>
       <div class="field">
-        <label>巡航速度・高速道路 (km/h)</label>
+        <label id="speedLabel">巡航速度・高速道路 (km/h)</label>
         <input id="speedInput" type="number" class="w-sm" value="90" min="20" max="140">
       </div>
       <div class="field">
@@ -313,10 +321,10 @@
     </div>
     <div class="note">
       ※ 巡航速度は「設定値±ばらつき」の一様分布でモンテカルロ試行 (2,000回) し、通過時刻の 10〜90 パーセンタイルを幅として表示しています。<br>
-      ※ 区間ごとの速度は OSRM の道路種別ごとの想定速度を巡航速度に合わせてスケールするため、市街地・一般道・ランプは自動的に遅くなります。上り勾配 (±5%にクランプ) では最大25%減速します。標高は地形データのため、トンネル区間では実際より高く出ることがあります。<br>
+      ※ 区間ごとの速度はルートエンジンの道路種別ごとの想定速度を巡航速度に合わせてスケールするため、市街地・一般道・ランプは自動的に遅くなります。下道モードでは交差点・信号での損失を含んだ想定所要時間をもとにします。上り勾配 (±5%にクランプ) では最大25%減速します。標高は地形データのため、トンネル区間では実際より高く出ることがあります。<br>
       ※ 天気は中央値時刻に最も近い1時間の予報。降水量・風は通過時刻レンジ内の最大値も併記します。<br>
       ※ 「規制の目安」は予報値からの推定であり、実際の規制・渋滞は NEXCO 各社・JARTIC の公式サイトで確認してください (JARTIC オープンデータは月次更新の過去データのためリアルタイム反映不可)。<br>
-      ※ データ: ルート = OSRM (OpenStreetMap) / 天気・標高 = Open-Meteo (予報は16日先まで) / 地名検索 = Nominatim
+      ※ データ: ルート = OSRM (高速優先) / Valhalla (有料回避・下道) (いずれも OpenStreetMap) / 天気・標高 = Open-Meteo (予報は16日先まで) / 地名検索 = Nominatim
     </div>
   </div>
 </div>
@@ -331,6 +339,14 @@ const OSRM_SERVERS = [
   'https://router.project-osrm.org',
   'https://routing.openstreetmap.de/routed-car'
 ];
+// 公開 OSRM は exclude (高速・有料除外) 非対応のため、有料回避・下道は Valhalla で検索する
+const VALHALLA_SERVER = 'https://valhalla1.openstreetmap.de';
+const ROAD_MODES = {
+  hw:     { label: '高速優先',       engine: 'OSRM',     speedLabel: '巡航速度・高速道路 (km/h)', speed: 90, delta: 10 },
+  notoll: { label: '有料道路を避ける', engine: 'Valhalla', speedLabel: '流れの速さ・一般道 (km/h)', speed: 45, delta: 6 },
+  local:  { label: '下道のみ',       engine: 'Valhalla', speedLabel: '流れの速さ・一般道 (km/h)', speed: 40, delta: 6 }
+};
+const currentRoadMode = () => document.querySelector('input[name="roadMode"]:checked').value;
 
 const WMO = {
   0:['快晴','☀️'],1:['晴れ','🌤️'],2:['一部曇り','⛅'],3:['曇り','☁️'],
@@ -347,8 +363,9 @@ const WMO = {
 const COMPASS = ['北','北北東','北東','東北東','東','東南東','南東','南南東','南','南南西','南西','西南西','西','西北西','北西','北北西'];
 const SNOW_CODES = [71, 73, 75, 77, 85, 86];
 
-// NEXCO の運用に近い目安 (風速・時間雨量) から規制リスクを推定
-function regulationRisks(wx) {
+// NEXCO の運用に近い目安 (風速・時間雨量) から規制リスクを推定。一般道は冠水・倒木など一般道向けの表現にする
+function regulationRisks(wx, roadMode) {
+  if (roadMode && roadMode !== 'hw') return localRoadRisks(wx);
   const risks = [];
   if (wx.windMax >= 20 || wx.gustMax >= 25) risks.push(['強風: 通行止めの可能性', 'high']);
   else if (wx.windMax >= 13 || wx.gustMax >= 18) risks.push(['強風: 速度規制の可能性', 'mid']);
@@ -359,7 +376,18 @@ function regulationRisks(wx) {
   return risks;
 }
 
-const state = { routes: [], selectedRoute: -1, routeLayers: [], markers: [], profileCache: {}, gradeCache: {} };
+function localRoadRisks(wx) {
+  const risks = [];
+  if (wx.windMax >= 20 || wx.gustMax >= 25) risks.push(['強風: 倒木・飛来物、橋梁の通行止めの可能性', 'high']);
+  else if (wx.windMax >= 13 || wx.gustMax >= 18) risks.push(['強風: ハンドルを取られる・飛来物注意', 'mid']);
+  if (wx.precipMax >= 30) risks.push(['大雨: アンダーパス冠水・事前通行規制区間の通行止めの可能性', 'high']);
+  else if (wx.precipMax >= 10) risks.push(['大雨: 冠水・視界不良に注意', 'mid']);
+  if (wx.codes.some(c => SNOW_CODES.includes(c))) risks.push(['降雪: 冬用タイヤ必須・峠道の通行止め/チェーン規制の可能性', 'high']);
+  if (wx.codes.some(c => c === 45 || c === 48)) risks.push(['濃霧: 視界不良', 'mid']);
+  return risks;
+}
+
+const state = { routes: [], routeMode: 'hw', selectedRoute: -1, routeLayers: [], markers: [], profileCache: {}, gradeCache: {} };
 
 const map = L.map('map').setView([36.2, 137.5], 6);
 const tileUrl = IS_FILE_PROTOCOL
@@ -522,8 +550,15 @@ async function resolvePoint(input) {
   return { lat: +items[0].lat, lon: +items[0].lon, name: q };
 }
 
-// ---------- ルート検索 (OSRM) ----------
+// ---------- ルート検索 (高速優先 = OSRM / 有料回避・下道 = Valhalla) ----------
 async function fetchRoutes(points) {
+  const roadMode = currentRoadMode();
+  const routes = roadMode === 'hw' ? await fetchOsrmRoutes(points) : await fetchValhallaRoutes(points, roadMode);
+  state.routeMode = roadMode;
+  return routes;
+}
+
+async function fetchOsrmRoutes(points) {
   const coordStr = points.map(p => `${p.lon},${p.lat}`).join(';');
   const query = `alternatives=true&overview=full&geometries=geojson&steps=true&annotations=distance,duration,speed`;
   let lastErr = null;
@@ -536,6 +571,62 @@ async function fetchRoutes(points) {
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('ルート検索に失敗しました');
+}
+
+function decodePolyline6(str) {
+  const coords = [];
+  let i = 0, lat = 0, lon = 0;
+  while (i < str.length) {
+    for (const which of [0, 1]) {
+      let shift = 0, result = 0, b;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+      const delta = (result & 1) ? ~(result >> 1) : (result >> 1);
+      if (which === 0) lat += delta; else lon += delta;
+    }
+    coords.push([lon / 1e6, lat / 1e6]);
+  }
+  return coords;
+}
+
+// Valhalla の trip を OSRM と同じ形 (geometry / legs[].steps / legs[].annotation) に変換する。
+// 区間速度は「マヌーバ(案内区間)ごとの距離 ÷ 想定時間」で、交差点・信号の損失を含む。
+function valhallaTripToRoute(trip) {
+  const coordinates = [];
+  const legs = trip.legs.map((leg, li) => {
+    const pts = decodePolyline6(leg.shape);
+    const segD = [];
+    for (let i = 1; i < pts.length; i++) segD.push(haversine(pts[i-1][1], pts[i-1][0], pts[i][1], pts[i][0]));
+    const duration = new Array(segD.length).fill(0);
+    const steps = [];
+    for (const m of leg.maneuvers) {
+      const a = m.begin_shape_index, b = Math.min(m.end_shape_index, segD.length);
+      let d = 0;
+      for (let k = a; k < b; k++) d += segD[k];
+      const v = m.time > 0 && d > 0 ? d / m.time : 25;
+      for (let k = a; k < b; k++) duration[k] = segD[k] / v;
+      if (m.length > 0) steps.push({ distance: d, name: (m.street_names || [])[0] || '' });
+    }
+    const speed = segD.map((d, k) => duration[k] > 0 ? d / duration[k] : 25);
+    coordinates.push(...(li === 0 ? pts : pts.slice(1)));
+    return { steps, annotation: { distance: segD, duration, speed } };
+  });
+  return { distance: trip.summary.length * 1000, duration: trip.summary.time, geometry: { coordinates }, legs };
+}
+
+async function fetchValhallaRoutes(points, roadMode) {
+  const req = {
+    locations: points.map(p => ({ lat: p.lat, lon: p.lon })),
+    costing: 'auto',
+    costing_options: { auto: { use_tolls: 0, use_highways: roadMode === 'local' ? 0 : 0.5 } },
+    alternates: points.length === 2 ? 2 : 0,
+    language: 'ja-JP',
+    units: 'kilometers'
+  };
+  // GET にすると CORS のプリフライトが発生しない
+  const res = await fetch(`${VALHALLA_SERVER}/route?json=${encodeURIComponent(JSON.stringify(req))}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.trip) throw new Error(`ルートが見つかりません (Valhalla: ${data.error || res.status})`);
+  return [data.trip, ...(data.alternates || []).map(a => a.trip)].map(valhallaTripToRoute);
 }
 
 function clearRouteLayers() {
@@ -571,7 +662,7 @@ function renderRouteChips() {
     const roads = mainRoadNames(r).slice(0, 3).join('・') || '一般道路';
     const chip = document.createElement('div');
     chip.className = 'route-chip' + (i === state.selectedRoute ? ' selected' : '');
-    chip.innerHTML = `ルート${i + 1}: ${(r.distance/1000).toFixed(0)} km<small>${roads}・OSRM想定 ${fmtDur(r.duration * 1000)}</small>`;
+    chip.innerHTML = `ルート${i + 1}: ${(r.distance/1000).toFixed(0)} km<small>${roads}・${ROAD_MODES[state.routeMode].engine}想定 ${fmtDur(r.duration * 1000)}</small>`;
     chip.addEventListener('click', () => selectRoute(i));
     wrap.appendChild(chip);
   });
@@ -588,6 +679,13 @@ function mainRoadNames(route) {
 
 function selectRoute(i) {
   state.selectedRoute = i;
+  // 一般道は信号・交差点の損失込みで道路ごとの差が大きいため、選んだルートの基準速度を初期値にする
+  if (state.routeMode !== 'hw' && state.routes[i]) {
+    if (!state.profileCache[i]) state.profileCache[i] = buildProfile(state.routes[i]);
+    const base = Math.round(cruiseBaseSpeed(state.profileCache[i]) * 3.6);
+    $('speedInput').value = base;
+    $('deltaInput').value = Math.max(Math.round(base * 0.15), 1);
+  }
   drawRoutes();
   renderRouteChips();
   $('simBtn').disabled = false;
@@ -750,7 +848,8 @@ $('trackFileInput').addEventListener('change', async e => {
     try {
       routes = await fetchRoutes(sampled);
     } catch (err) {
-      routes = [syntheticRoute(pts)]; // OSRM 不通時は軌跡をそのまま使用 (区間速度は一定)
+      routes = [syntheticRoute(pts)]; // ルートエンジン不通時は軌跡をそのまま使用 (区間速度は一定)
+      state.routeMode = currentRoadMode();
     }
     applyImportedRoutes(routes, `ファイル (${file.name})`);
   } catch (err) {
@@ -760,7 +859,7 @@ $('trackFileInput').addEventListener('change', async e => {
   }
 });
 
-// ---------- 速度プロファイル (OSRM 区間速度) ----------
+// ---------- 速度プロファイル (ルートエンジンの区間速度) ----------
 function buildProfile(route) {
   const coords = route.geometry.coordinates;
   const segDist = [], segSpeed = [];
@@ -999,6 +1098,17 @@ function weatherAt(wx, p10Ms, p50Ms, p90Ms) {
 }
 
 // ---------- 実行・表示 ----------
+// 道路モードの切替で速度の既定値・ラベルを一般道/高速向けに入れ替える
+document.querySelectorAll('input[name="roadMode"]').forEach(r =>
+  r.addEventListener('change', () => {
+    const m = ROAD_MODES[currentRoadMode()];
+    $('speedLabel').textContent = m.speedLabel;
+    $('speedInput').value = m.speed;
+    $('deltaInput').value = m.delta;
+    if (state.routes.length) setStatus(`道路を「${m.label}」に変更しました。「① ルート検索」で検索し直してください。`);
+  })
+);
+
 document.querySelectorAll('input[name="timeMode"]').forEach(r =>
   r.addEventListener('change', () => {
     $('timeLabel').textContent = document.querySelector('input[name="timeMode"]:checked').value === 'dep' ? '出発時刻' : '到着時刻';
@@ -1056,7 +1166,7 @@ $('simBtn').addEventListener('click', async () => {
     const weather = await fetchWeather(checkpoints);
 
     renderResults(checkpoints, sim, weather, mode, refMs, route);
-    setStatus(`完了。高速巡航の基準速度 (OSRM想定) ${(cruiseBase * 3.6).toFixed(0)} km/h → 設定 ${vCruise} km/h にスケール${jams.length ? ` / 渋滞・規制区間 ${jams.length} 件を反映` : ''}${useGrade && gradeInfo ? ' / 勾配補正あり' : ''}`);
+    setStatus(`完了。${ROAD_MODES[state.routeMode].label}・基準速度 (${ROAD_MODES[state.routeMode].engine}想定) ${(cruiseBase * 3.6).toFixed(0)} km/h → 設定 ${vCruise} km/h にスケール${jams.length ? ` / 渋滞・規制区間 ${jams.length} 件を反映` : ''}${useGrade && gradeInfo ? ' / 勾配補正あり' : ''}`);
   } catch (e) {
     setStatus(e.message, true);
   } finally {
@@ -1098,7 +1208,7 @@ function renderResults(checkpoints, sim, weather, mode, refMs, route) {
     if (wx) {
       const [desc, icon] = WMO[wx.code] || ['不明', '❓'];
       markerEmoji = icon;
-      risks = regulationRisks(wx);
+      risks = regulationRisks(wx, state.routeMode);
       const riskHtml = risks.length
         ? risks.map(([t, lv]) => `<span class="badge ${lv}">${t}</span>`).join('')
         : '<span class="time-range">—</span>';
