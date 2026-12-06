@@ -617,7 +617,9 @@ async function fetchValhallaRoutes(points, roadMode) {
   const req = {
     locations: points.map(p => ({ lat: p.lat, lon: p.lon })),
     costing: 'auto',
-    costing_options: { auto: { use_tolls: 0, use_highways: roadMode === 'local' ? 0 : 0.5 } },
+    // use_highways=0 だと国道1号などの幹線(trunk)まで避けて大回りになるため、下道は 0.5 (有料は use_tolls で除外)。
+    // フェリーは有料なので両モードとも避ける。
+    costing_options: { auto: { use_tolls: 0, use_ferry: 0, use_highways: roadMode === 'local' ? 0.5 : 1 } },
     alternates: points.length === 2 ? 2 : 0,
     language: 'ja-JP',
     units: 'kilometers'
@@ -718,44 +720,80 @@ $('routeBtn').addEventListener('click', async () => {
 });
 
 // ---------- Google Maps インポート ----------
+// 住所を Nominatim が引けるように正規化 (全角英数→半角・郵便番号除去・"丁目/番地"をハイフンへ)
+function normalizeJpAddress(q) {
+  return q.normalize('NFKC')
+    .replace(/[−‐―ー－]/g, '-')
+    .replace(/〒?\s*\d{3}-\d{4}\s*/, '')
+    .replace(/(\d+)丁目(\d+)(?:番地?|-)(\d+)号?/, '$1-$2-$3')
+    .trim();
+}
+
+// 住所が見つからない場合は末尾 (番地→丁目) を削りながら段階的に検索する
+async function geocodeLoose(name) {
+  let q = normalizeJpAddress(name);
+  const candidates = [q];
+  while (/-\d+$/.test(q)) { q = q.replace(/-\d+$/, ''); candidates.push(/\d$/.test(q) && !q.includes('-') ? q + '丁目' : q); }
+  for (const c of candidates.slice(0, 4)) {
+    const items = await nominatimSearch(c, 1);
+    if (items.length) return { lat: +items[0].lat, lon: +items[0].lon };
+  }
+  return null;
+}
+
+// 経路URL: /maps/dir/<地点1>/<地点2>/.../@表示位置/data=...
+// 地点は「名前/住所」か「緯度,経度」。名前の地点だけ data 内に !1d経度!2d緯度 が順番に入る (緯度経度の地点は !1m0)。
+// data 内の !1b1 は「高速道路を使わない」、!2b1 は「有料道路を使わない」。
 function parseGmapUrl(url) {
-  const m = url.match(/\/maps\/dir\/([^@]+)/);
+  const m = url.match(/\/maps\/dir\/([^?#]*)/);
   if (!m) throw new Error('経路URLではありません。Google Maps で経路表示中の URL (https://.../maps/dir/...) を貼ってください');
-  const names = m[1].split('/')
-    .filter(s => s && !s.startsWith('data='))
+  const segs = m[1].split('/');
+  const dataSeg = segs.find(s => s.startsWith('data=')) || '';
+  const names = segs
+    .filter(s => s && !s.startsWith('data=') && !s.startsWith('@'))
     .map(s => decodeURIComponent(s.replace(/\+/g, ' ')).trim())
     .filter(Boolean);
-  // data ブロック内の地点座標 (!1d経度!2d緯度)。日本近辺のみ採用
-  const coords = [];
-  for (const mm of url.matchAll(/!1d(1[2-5]\d(?:\.\d+)?)!2d([2-4]\d(?:\.\d+)?)/g)) {
-    const lon = +mm[1], lat = +mm[2];
-    if (lat >= 24 && lat <= 46 && lon >= 122 && lon <= 154) coords.push({ lat, lon });
+  const dataCoords = [];
+  for (const mm of dataSeg.matchAll(/!1d(-?\d+(?:\.\d+)?)!2d(-?\d+(?:\.\d+)?)/g)) {
+    dataCoords.push({ lat: +mm[2], lon: +mm[1] });
   }
-  return { names, coords };
+  const waypoints = names.map(name => {
+    const ll = name.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (ll) return { name, lat: +ll[1], lon: +ll[2] };
+    const c = dataCoords.shift();
+    return c ? { name, ...c } : { name };
+  });
+  const avoidHighways = /!1b1/.test(dataSeg);
+  const avoidTolls = /!2b1/.test(dataSeg);
+  return { waypoints, avoidHighways, avoidTolls };
+}
+
+function setRoadMode(mode) {
+  const r = document.querySelector(`input[name="roadMode"][value="${mode}"]`);
+  if (r && !r.checked) { r.checked = true; r.dispatchEvent(new Event('change')); }
 }
 
 async function importFromGmapUrl() {
   const url = $('gmapUrlInput').value.trim();
   if (!url) throw new Error('Google Maps の URL を貼り付けてください');
   if (/goo\.gl|maps\.app/.test(url)) throw new Error('短縮URLは展開できません。PCブラウザで経路を開き、アドレスバーの長い URL を貼ってください');
-  const { names, coords } = parseGmapUrl(url);
-  let waypoints;
-  if (coords.length >= 2) {
-    waypoints = coords; // 出発・到着・ドラッグ経由点が URL 内の順で入っている
-  } else {
-    if (names.length < 2) throw new Error('URL から出発地・到着地を読み取れませんでした');
-    setStatus('URL の地点名を解決中…');
-    waypoints = [];
-    for (const n of names) {
-      const items = await nominatimSearch(n, 1);
-      if (!items.length) throw new Error(`「${n}」を地名解決できませんでした`);
-      waypoints.push({ lat: +items[0].lat, lon: +items[0].lon });
-    }
+  const { waypoints: parsed, avoidHighways, avoidTolls } = parseGmapUrl(url);
+  if (parsed.length < 2) throw new Error('URL から出発地・到着地を読み取れませんでした');
+  if (avoidHighways) setRoadMode('local');
+  else if (avoidTolls) setRoadMode('notoll');
+  let waypoints = [];
+  for (const wp of parsed) {
+    if (wp.lat != null) { waypoints.push({ lat: wp.lat, lon: wp.lon }); continue; }
+    setStatus(`URL の地点「${wp.name}」を解決中…`);
+    const c = await geocodeLoose(wp.name);
+    if (!c) throw new Error(`「${wp.name}」を地名解決できませんでした`);
+    waypoints.push(c);
   }
   if (waypoints.length > 25) waypoints = sampleTrack(waypoints, 25);
   setStatus('道路に沿ってルートを再構築中…');
   const routes = await fetchRoutes(waypoints);
-  applyImportedRoutes(routes, 'Google Maps URL');
+  const modeNote = avoidHighways || avoidTolls ? `・Google の設定に合わせて「${ROAD_MODES[state.routeMode].label}」` : '';
+  applyImportedRoutes(routes, `Google Maps URL${modeNote}`);
 }
 
 function parseTrackFile(text, fileName) {
