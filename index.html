@@ -176,6 +176,39 @@
   .elev { color: #94a3b8; font-size: 11px; }
   .panel-title { font-size: 13px; font-weight: 600; color: #475569; margin-bottom: 6px; }
   .panel-help { font-size: 12px; color: #64748b; margin-bottom: 8px; line-height: 1.6; }
+  .snow-legend {
+    background: rgba(255,255,255,.92);
+    border-radius: 8px;
+    box-shadow: 0 1px 5px rgba(0,0,0,.25);
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.7;
+    color: #1e293b;
+  }
+  .snow-legend .snow-title { font-weight: 700; }
+  .snow-legend .snow-swatch {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,.9);
+    box-shadow: 0 0 0 1px rgba(15,23,42,.25);
+    margin-right: 6px;
+    vertical-align: -1px;
+  }
+  .snow-legend .snow-meta { color: #64748b; font-size: 11px; }
+  .snow-legend button {
+    background: #fff;
+    color: #2563eb;
+    border: 1px dashed #93c5fd;
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    margin-top: 4px;
+  }
+  .snow-legend button:hover { background: #eff6ff; }
+  .snow-legend button:disabled { color: #94a3b8; border-color: #cbd5e1; cursor: wait; }
   .protocol-note {
     display: none;
     margin-top: 10px;
@@ -324,7 +357,7 @@
       ※ 区間ごとの速度はルートエンジンの道路種別ごとの想定速度を巡航速度に合わせてスケールするため、市街地・一般道・ランプは自動的に遅くなります。下道モードでは交差点・信号での損失を含んだ想定所要時間をもとにします。上り勾配 (±5%にクランプ) では最大25%減速します。標高は地形データのため、トンネル区間では実際より高く出ることがあります。<br>
       ※ 天気は中央値時刻に最も近い1時間の予報。降水量・風は通過時刻レンジ内の最大値も併記します。<br>
       ※ 「規制の目安」は予報値からの推定であり、実際の規制・渋滞は NEXCO 各社・JARTIC の公式サイトで確認してください (JARTIC オープンデータは月次更新の過去データのためリアルタイム反映不可)。<br>
-      ※ データ: ルート = OSRM (高速優先) / Valhalla (有料回避・下道) (いずれも OpenStreetMap) / 天気・標高 = Open-Meteo (予報は16日先まで) / 地名検索 = Nominatim
+      ※ データ: ルート = OSRM (高速優先) / Valhalla (有料回避・下道) (いずれも OpenStreetMap) / 天気・標高 = Open-Meteo (予報は16日先まで) / 地名検索 = Nominatim / 積雪深 = 気象庁アメダス (地図右上のレイヤーで表示、毎正時観測)
     </div>
   </div>
 </div>
@@ -401,6 +434,124 @@ const tileOptions = {
   maxZoom: 19
 };
 L.tileLayer(tileUrl, tileOptions).addTo(map);
+
+// ---------- 積雪深レイヤー (気象庁アメダス) ----------
+// 気象庁の bosai データは Access-Control-Allow-Origin: * のためブラウザから直接取得できる。
+// 積雪深 (snow) は毎正時の map ファイルにのみ入る (10分毎ファイルには無い) ので、
+// latest_time.txt の時刻を正時に切り下げて取得する。観測地点は約336地点。
+const SNOW_BINS = [
+  { min: 100, color: '#dc2626', radius: 13, label: '100 cm 以上' },
+  { min: 50,  color: '#9333ea', radius: 11, label: '50〜99 cm' },
+  { min: 30,  color: '#4f46e5', radius: 9,  label: '30〜49 cm' },
+  { min: 10,  color: '#0284c7', radius: 7,  label: '10〜29 cm' },
+  { min: 1,   color: '#7dd3fc', radius: 5,  label: '1〜9 cm' },
+  { min: 0,   color: '#cbd5e1', radius: 3,  label: '0 cm' }
+];
+function snowDepthStyle(cm) {
+  return SNOW_BINS.find(b => cm >= b.min) || SNOW_BINS[SNOW_BINS.length - 1];
+}
+// latest_time.txt (例: 2026-12-20T23:20:00+09:00) から正時のファイル名用タイムスタンプを作る。
+// 文字列の壁時計時刻をそのまま使うため、閲覧者のタイムゾーンに影響されない。
+function amedasHourStamp(latestText, hoursBack = 0) {
+  const m = latestText.trim().match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):/);
+  if (!m) throw new Error('アメダスの最新時刻を読み取れませんでした');
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - hoursBack));
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}0000`;
+}
+// amedastable.json の緯度・経度は [度, 分] 形式
+function amedasLatLon(station) {
+  const conv = ([deg, min]) => deg + Math.sign(deg || 1) * min / 60;
+  return [conv(station.lat), conv(station.lon)];
+}
+
+const snowLayer = L.layerGroup();
+let snowStationTable = null; // 地点表は変わらないので一度だけ取得して使い回す
+let snowLoaded = false;
+let snowLoading = false;
+
+const snowLegend = L.control({ position: 'bottomright' });
+snowLegend.onAdd = () => {
+  const div = L.DomUtil.create('div', 'snow-legend');
+  div.innerHTML = '<div class="snow-title">❄️ 積雪深 (アメダス)</div>' +
+    [...SNOW_BINS].reverse().map(b =>
+      `<div><span class="snow-swatch" style="background:${b.color}"></span>${b.label}</div>`).join('') +
+    '<div class="snow-meta" id="snowMeta">読み込み中…</div>' +
+    '<button id="snowRefreshBtn" type="button">↻ 最新に更新</button>';
+  L.DomEvent.disableClickPropagation(div);
+  div.querySelector('#snowRefreshBtn').addEventListener('click', () => loadSnowDepth(true));
+  return div;
+};
+
+async function loadSnowDepth(force = false) {
+  if (snowLoading || (snowLoaded && !force)) return;
+  snowLoading = true;
+  const meta = $('snowMeta'), btn = $('snowRefreshBtn');
+  if (meta) meta.textContent = '読み込み中…';
+  if (btn) btn.disabled = true;
+  try {
+    const latestRes = await fetch('https://www.jma.go.jp/bosai/amedas/data/latest_time.txt');
+    if (!latestRes.ok) throw new Error('アメダスの最新時刻の取得に失敗しました');
+    const latestText = await latestRes.text();
+    if (!snowStationTable) {
+      const tableRes = await fetch('https://www.jma.go.jp/bosai/amedas/const/amedastable.json');
+      if (!tableRes.ok) throw new Error('アメダス地点表の取得に失敗しました');
+      snowStationTable = await tableRes.json();
+    }
+    // 正時直後で積雪深が未掲載の場合は1時間前のファイルにフォールバックする
+    let stamp = null, observations = null;
+    for (const hoursBack of [0, 1]) {
+      const s = amedasHourStamp(latestText, hoursBack);
+      const res = await fetch(`https://www.jma.go.jp/bosai/amedas/data/map/${s}.json`);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (Object.values(data).some(v => v && v.snow)) { stamp = s; observations = data; break; }
+    }
+    if (!observations) throw new Error('積雪深データが見つかりませんでした');
+
+    snowLayer.clearLayers();
+    const renderer = L.canvas({ padding: 0.5 });
+    const points = Object.entries(observations)
+      .filter(([code, v]) => v && v.snow && v.snow[0] != null && snowStationTable[code])
+      .map(([code, v]) => ({ station: snowStationTable[code], cm: v.snow[0] }))
+      .sort((a, b) => a.cm - b.cm); // 深い地点を上に描く
+    const observedAt = `${+stamp.slice(4, 6)}/${+stamp.slice(6, 8)} ${stamp.slice(8, 10)}:00`;
+    for (const { station, cm } of points) {
+      const style = snowDepthStyle(cm);
+      L.circleMarker(amedasLatLon(station), {
+        renderer,
+        radius: style.radius,
+        color: '#fff',
+        weight: 1,
+        fillColor: style.color,
+        fillOpacity: cm === 0 ? 0.55 : 0.85
+      }).bindPopup(
+        `<b>${station.kjName}</b><br>積雪深: <b>${cm} cm</b>` +
+        `<br><span class="time-range">標高 ${station.alt} m / ${observedAt} 観測 (気象庁アメダス)</span>`
+      ).addTo(snowLayer);
+    }
+    snowLoaded = true;
+    if (meta) meta.textContent = `${observedAt} 観測・${points.length}地点 (気象庁)`;
+  } catch (e) {
+    snowLoaded = false;
+    if (meta) meta.textContent = '取得に失敗しました';
+    setStatus(`積雪深の取得に失敗しました: ${e.message}`, true);
+  } finally {
+    snowLoading = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+// 初めて有効化されたときにだけ取得する (lazy load)。凡例は表示中のみ出す。
+L.control.layers(null, { '❄️ 積雪深 (アメダス)': snowLayer }, { collapsed: false }).addTo(map);
+map.on('overlayadd', e => {
+  if (e.layer !== snowLayer) return;
+  snowLegend.addTo(map);
+  loadSnowDepth();
+});
+map.on('overlayremove', e => {
+  if (e.layer === snowLayer) snowLegend.remove();
+});
 
 if (IS_FILE_PROTOCOL) {
   $('protocolNotice').style.display = 'block';
